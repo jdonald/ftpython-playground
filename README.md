@@ -13,26 +13,46 @@ them against their GIL counterparts across a range of parallel workloads.
 | `torch` | Matrix multiply (eager + `torch.compile`) | PyTorch eager/Inductor; multi-thread dispatch |
 | `triton` | Vector addition kernel | Triton-CPU backend (build-from-source) |
 
-### Expected results at a glance
+### Results at a glance
+
+Absolute wall-clock medians on a 4-core machine, CPython 3.13.7, comparing the
+GIL build against the free-threaded (NoGIL) build **directly**. Lower is better.
 
 ```
-                              GIL Python    NoGIL Python
-────────────────────────────────────────────────────────
-Pi (4 threads)                  0.77×         2.29×
-Merge sort (4 threads)          0.87×         1.26×
-Histogram pure-Python           0.86×         2.11×
-Histogram C-ext atomics         4.23×         4.21×   (both can release the GIL)
+                       │   single-threaded   │    4 threads
+  workload             │   GIL      NoGIL     │   GIL      NoGIL
+  ─────────────────────┼─────────────────────┼──────────────────────
+  Pi (2M terms)        │  135 ms   172 ms     │  205 ms   128 ms
+  Merge sort (50k)     │  106 ms   190 ms     │  130 ms   150 ms
+  Histogram (1M)       │  129 ms   159 ms     │  194 ms   131 ms
 ```
 
-Key takeaways:
-- **GIL Python**: multithreading pure-Python code is *slower* than single-threaded
-  (thread overhead with no parallelism).
-- **NoGIL Python**: pure-Python multithreading achieves near-linear speedup.
-- **C extensions that release the GIL** (`Py_BEGIN_ALLOW_THREADS`) achieve
-  speedup under *both* GIL and NoGIL builds.
-- **Single-threaded overhead**: free-threaded CPython is ~20–30% slower per thread
-  than the GIL build (reference counting becomes atomic). This regression shrinks
-  in each release.
+**Which is slower, GIL vs NoGIL?** Read the table *across* each pair:
+
+- **Single-threaded: NoGIL is slower in every case** (1.2×–1.8×). This is the
+  free-threading tax — reference counting becomes atomic and specializing
+  adaptive interpreter optimizations are partly disabled. This directly answers
+  "does activating free-threading cost single-threaded performance?" — **yes**,
+  noticeably, especially for allocation-heavy code like merge sort (106→190 ms).
+- **4 threads: NoGIL wins for Pi (205→128) and Histogram (194→131)** because the
+  threads finally run in parallel. **Merge sort is the exception**: GIL 4-thread
+  (130 ms) still beats NoGIL 4-thread (150 ms), because the final k-way merge is
+  serial and NoGIL's higher per-op cost isn't recovered by parallelizing only
+  the sort phase.
+- **GIL build, 4 threads is slower than its own single-threaded** (e.g. Pi
+  135→205) — adding threads under the GIL only adds contention/overhead with no
+  parallelism. That regression is what the old per-runtime "speedup ratios"
+  showed; it is *not* a GIL-vs-NoGIL comparison.
+
+> Note: the earlier version of this README reported per-runtime ratios
+> (parallel ÷ single *within the same interpreter*). Those numbers (e.g.
+> "0.77× / 2.29×") describe whether threading helps *that* interpreter — they
+> cannot be read as "GIL vs NoGIL". The table above is the corrected,
+> apples-to-apples absolute comparison.
+
+The C-extension atomic histogram (see below) releases the GIL via
+`Py_BEGIN_ALLOW_THREADS`, so it parallelizes under **both** builds and is the
+fastest variant regardless of interpreter.
 
 ---
 
@@ -190,36 +210,56 @@ venvs/nogil/bin/python -m benchmarks.bench_histogram 2000000
 ### `bench_torch` — PyTorch Eager + `torch.compile`
 
 ```bash
-venvs/nogil/bin/python -m benchmarks.bench_torch 512
+venvs/nogil/bin/python -m benchmarks.bench_torch 1024
 ```
 
-**Compatibility** (torch 2.12, June 2025):
+Both PyTorch eager and `torch.compile` (Inductor) were verified working on
+**Python 3.13t (NoGIL)** with torch 2.12 (no 3.14t wheel exists yet, so 3.13t
+is used). Output is identical to the GIL build.
 
-| Feature | Python 3.13 GIL | Python 3.13t NoGIL |
-|---------|----------------|--------------------|
-| `torch.mm` eager | ✅ | ✅ |
-| `torch.compile` / Inductor | ✅ | ✅ (with caveat) |
-| Multi-thread dispatch | ✅ (serialised by GIL) | ✅ (parallel) |
+**Eager vs Inductor — verified results** (1024², CPU, `torch.set_num_threads(1)`):
 
-**Known issue — Triton under NoGIL**: `torch.compile` uses Triton internally.
-`triton._C.libtriton` has not declared `Py_MOD_GIL_NOT_USED`, so importing it
-under Python 3.13t/3.14t temporarily **re-enables the GIL** and prints:
+| workload | eager | Inductor | ratio | why |
+|----------|-------|----------|-------|-----|
+| matmul | 28.0 ms | 24.0 ms | ~1.1× | eager already calls optimized BLAS GEMM; nothing to fuse |
+| **fused elementwise** | 88 ms | **14 ms** | **6–9×** | Inductor fuses the pointwise chain into one C++/OpenMP kernel |
+| softmax | ~11 ms | ~10 ms | ~1.0× | memory-bound reduction, modest gain |
 
-```
+The headline difference is **kernel fusion**: eager executes one ATen kernel per
+operation (materializing a temporary each time), while Inductor fuses a chain of
+pointwise ops (`tanh(x*2+1) * sigmoid(x) + x*x`) into a single generated kernel.
+BLAS-backed matmul is already optimal in eager, so Inductor is roughly neutral
+there. This pattern holds on **both** GIL and NoGIL builds.
+
+**Verified NoGIL issue — `torch.compile` re-enables the GIL.** This is not just a
+warning: importing `triton._C.libtriton` (pulled in by `torch.compile`) flips the
+GIL back **on for the whole process**, because that C extension has not declared
+`Py_MOD_GIL_NOT_USED`. Measured directly:
+
+```python
+>>> import sys, torch
+>>> sys._is_gil_enabled()            # False  (free-threaded build)
+>>> f = torch.compile(lambda x: x*2)
+>>> f(torch.randn(10))               # triggers the triton import
 RuntimeWarning: The global interpreter lock (GIL) has been enabled to load
-module 'triton._C.libtriton', which has not declared that it can run safely
-without the GIL.
+module 'triton._C.libtriton' ...
+>>> sys._is_gil_enabled()            # True   <-- GIL is back on, process-wide
 ```
 
-The compiled function still works correctly; the GIL is only held during the
-Triton import, not during kernel execution.  To suppress the warning and keep
-the GIL disabled throughout (at your own risk):
+So after a single `torch.compile`, every Python thread is serialized again. The
+benchmark prints `*** GIL RE-ENABLED ***` when it detects this transition. To
+keep the GIL off (the CPU Inductor backend uses C++/OpenMP codegen, *not* Triton,
+so it runs fine without it):
 
 ```bash
-PYTHON_GIL=0 python run_benchmarks.py --bench torch
+PYTHON_GIL=0 venvs/nogil/bin/python run_benchmarks.py --bench torch
+# verified: sys._is_gil_enabled() stays False through torch.compile
 ```
 
-Tracking: [triton-lang/triton#5563](https://github.com/triton-lang/triton/issues/5563)
+Tracking: [triton-lang/triton#8491](https://github.com/triton-lang/triton/issues/8491)
+("C extension missing Py_MOD_GIL declaration causes GIL re-enable warning").
+Related: [#6721](https://github.com/triton-lang/triton/issues/6721) (segfault on
+Python 3.13t).
 
 ### `bench_triton` — Triton-CPU Vector Add
 
@@ -227,27 +267,60 @@ The standard `triton` package (bundled with torch) only includes CUDA/ROCm
 backends.  A separate CPU backend is under development as
 [triton-lang/triton-cpu](https://github.com/triton-lang/triton-cpu).
 
-**Status (June 2025)**: not available on PyPI; must be built from source.
+**Status**: not on PyPI; must be built from source against a **matching LLVM**.
+The `scripts/build_triton_cpu.sh` script in this repo automates the working
+recipe below.
 
 ```bash
-# Install build dependencies
-pip install ninja cmake pybind11
-
-# Clone and build
-git clone --recurse-submodules https://github.com/triton-lang/triton-cpu.git
-cd triton-cpu
-TRITON_CPU_BACKEND=1 pip install -e python --no-build-isolation
+bash scripts/build_triton_cpu.sh venvs/nogil/bin/python
 ```
 
-Requires: LLVM 18+, ~20 min build time.  Pre-built wheels sometimes published
-at [triton-cpu releases](https://github.com/triton-lang/triton-cpu/releases).
+What the script does (and the non-obvious things needed to make it work):
 
-Running the benchmark once triton-cpu is installed:
+1. **Clone the fork** with submodules:
+   ```bash
+   git clone --recurse-submodules https://github.com/triton-lang/triton-cpu.git
+   ```
+2. **Build only the CPU backend.** The default build also pulls the NVIDIA and
+   AMD backends, and the NVIDIA backend tries to **download `nvcc`/`cuobjdump`/
+   `nvdisasm`** from `developer.download.nvidia.com` at configure time. On a CPU
+   box (or any network that blocks that host) the build dies with `HTTP 403`.
+   Skip it:
+   ```bash
+   export TRITON_CODEGEN_BACKENDS=cpu          # don't build nvidia/amd
+   export TRITON_SKIP_NVIDIA_DOWNLOAD=1        # don't fetch the CUDA toolchain
+   ```
+   (The repo's `setup.py`/`build_helpers.py` honor these via the small patches
+   the script applies; upstream hardcodes `["nvidia","amd","cpu"]`.)
+3. **Provide a matching LLVM+MLIR.** Triton pins an exact LLVM commit
+   (`cmake/llvm-hash.txt`) and normally downloads a prebuilt of it from
+   `oaitriton.blob.core.windows.net`. If that host is blocked, point Triton at
+   an LLVM you supply:
+   ```bash
+   export LLVM_SYSPATH=/path/to/llvm        # dir with lib/cmake/{llvm,mlir}
+   ```
+   ⚠️ **Version must match.** The pin is usually a recent dev snapshot (LLVM
+   21/22-dev as of mid-2026). A too-old distro LLVM fails hard:
+   - LLVM 18 → `mlir-tblgen: Value 'discardableAttrs' unknown!`
+   - LLVM 20 → `getName() ... marked 'final' but is not virtual`,
+     `'create' is not a member`, `SideEffects::Resource` mismatches.
+   Match `head -c8 cmake/llvm-hash.txt` to the LLVM revision. If your distro
+   doesn't ship it, build LLVM from that commit (Release + `BUILD_SHARED_LIBS=ON`
+   + `LLVM_TARGETS_TO_BUILD=X86` keeps it to ~10 GB / ~1–2 h on 4 cores), which
+   is exactly what `scripts/build_triton_cpu.sh --build-llvm` does.
+4. **Install build deps and compile:**
+   ```bash
+   uv pip install --python <py> ninja cmake pybind11 wheel setuptools
+   TRITON_CPU_BACKEND=1 uv pip install --python <py> -e . --no-build-isolation
+   ```
+
+Run the benchmark once installed:
 ```bash
 venvs/nogil/bin/python -m benchmarks.bench_triton 1048576
 ```
 
-**NoGIL notes** (same as torch above): triton imports re-enable the GIL.
+**NoGIL note**: like `torch.compile`, importing the Triton C extension re-enables
+the GIL process-wide on free-threaded builds (see the PyTorch section).
 
 ---
 
@@ -350,4 +423,5 @@ ftpython-playground/
 - [CPython C API: Free Threading](https://docs.python.org/3.13/c-api/init.html#c.Py_MOD_GIL_NOT_USED)
 - [NumPy free-threading tracking issue](https://github.com/numpy/numpy/issues/21076)
 - [PyTorch free-threading tracking](https://github.com/pytorch/pytorch/issues/114600)
-- [triton NoGIL tracking](https://github.com/triton-lang/triton/issues/5563)
+- [triton NoGIL: Py_MOD_GIL declaration #8491](https://github.com/triton-lang/triton/issues/8491)
+- [triton NoGIL: 3.13t segfault #6721](https://github.com/triton-lang/triton/issues/6721)

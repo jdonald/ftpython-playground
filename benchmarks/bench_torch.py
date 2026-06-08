@@ -16,7 +16,7 @@ Python 3.13t (free-threaded) from PyPI without any special flags.
 torch.compile / Inductor: uses Triton as its GPU backend.  On CPU it falls back
 to C++ codegen.  Under a free-threaded Python the Triton import will temporarily
 re-enable the GIL because triton._C.libtriton has not declared Py_MOD_GIL_NOT_USED.
-This is a known Triton limitation (tracked at github.com/triton-lang/triton#5563).
+This is a known Triton limitation (tracked at github.com/triton-lang/triton#8491).
 A RuntimeWarning is printed; the compiled function still runs correctly.
 
 If CUDA is unavailable torch silently falls back to CPU for all ops.
@@ -118,33 +118,77 @@ def run(matrix_size: int = 512, num_threads: int | None = None,
         f"torch={torch.__version__})"
     )
 
-    # --- 1. Eager single-thread ---
-    t_eager, _ = timeit(lambda: torch.mm(a, b), warmup=2, repeat=n_iters)
-    print_result("eager single-thread", t_eager)
+    import warnings
 
-    # --- 2. torch.compile (Inductor) ---
-    try:
-        import warnings
-        compiled_mm = torch.compile(torch.mm, backend="inductor")
-        # Warm-up (triggers compilation)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            _warmup_compiled(compiled_mm, a, b, n_warmup=3)
+    # Three workloads are benchmarked because eager-vs-Inductor differs wildly
+    # by op type:
+    #   * matmul     — eager already dispatches to an optimized BLAS GEMM, so
+    #                  Inductor has nothing to fuse and is ~neutral.
+    #   * elementwise— a chain of pointwise ops; eager materializes a temporary
+    #                  per op, Inductor fuses them into ONE kernel → big win.
+    #   * softmax    — memory-bound reduction; modest/neutral.
+    workloads = {}
 
-        t_compile, _ = timeit(lambda: compiled_mm(a, b), warmup=1, repeat=n_iters)
-        print_result("torch.compile / Inductor", t_compile, baseline=t_eager)
+    # matmul
+    workloads["matmul"] = (lambda x: torch.mm(x, x), a)
 
-        # Check for the known triton/nogil warning
-        if not getattr(sys, "_is_gil_enabled", lambda: True)():
-            print()
-            print("  NOTE: torch.compile imports triton._C.libtriton, which is not")
-            print("  declared Py_MOD_GIL_NOT_USED.  Python temporarily re-enables the")
-            print("  GIL during that import (RuntimeWarning suppressed above).")
-            print("  Tracked: https://github.com/triton-lang/triton/issues/5563")
-    except Exception as e:
-        print(f"  torch.compile failed: {e}")
+    # fused elementwise chain (the case where Inductor shines)
+    vec = torch.randn(4_000_000)
+    def _elementwise(t):
+        return torch.tanh(t * 2.0 + 1.0) * torch.sigmoid(t) + t * t
+    workloads["elementwise"] = (_elementwise, vec)
+
+    # softmax
+    mat = torch.randn(2048, 2048)
+    workloads["softmax"] = (lambda t: torch.softmax(t, dim=-1), mat)
+
+    gil_before_compile = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+
+    print(f"  {'workload':<14}{'eager':>12}{'inductor':>12}{'ratio':>9}")
+    print_separator()
+    eager_times = {}
+    for name, (fn, arg) in workloads.items():
+        t_eager, _ = timeit(lambda: fn(arg), warmup=3, repeat=n_iters)
+        eager_times[name] = t_eager
+        try:
+            compiled = torch.compile(fn, backend="inductor")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                for _ in range(3):  # warm-up triggers compilation
+                    compiled(arg)
+            t_comp, _ = timeit(lambda: compiled(arg), warmup=1, repeat=n_iters)
+            ratio = t_eager / t_comp if t_comp else 0.0
+            flag = "  <- fusion win" if ratio > 1.3 else ""
+            print(f"  {name:<14}{t_eager*1000:>10.2f}ms{t_comp*1000:>10.2f}ms"
+                  f"{ratio:>8.2f}x{flag}")
+        except Exception as e:
+            print(f"  {name:<14}{t_eager*1000:>10.2f}ms   compile failed: {e}")
+
+    print()
+    print("  Eager calls one ATen kernel per op; Inductor fuses pointwise chains")
+    print("  into a single C++/OpenMP kernel — hence the big elementwise speedup")
+    print("  while BLAS-backed matmul stays roughly neutral.")
+
+    # torch.compile / Triton-under-NoGIL note — report the ACTUAL GIL state
+    # transition, because importing Triton can silently flip the GIL back on.
+    gil_after_compile = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+    if not gil_before_compile:
+        print()
+        if gil_after_compile:
+            print("  *** GIL RE-ENABLED *** by torch.compile.")
+            print("  torch.compile imports triton._C.libtriton, which has not declared")
+            print("  Py_MOD_GIL_NOT_USED, so CPython re-enabled the GIL process-wide")
+            print(f"  (sys._is_gil_enabled(): {gil_before_compile} -> {gil_after_compile}).")
+            print("  Every Python thread in this process is now serialized again.")
+            print("  Override with PYTHON_GIL=0 (or -Xgil=0) to keep it disabled;")
+            print("  the CPU Inductor backend uses C++/OpenMP codegen (not Triton),")
+            print("  so kernels run fine without the GIL.")
+        else:
+            print("  GIL stayed disabled through torch.compile (PYTHON_GIL=0 in effect).")
+        print("  Tracked: https://github.com/triton-lang/triton/issues/8491")
 
     print_separator()
+    t_eager = eager_times["matmul"]  # for the multi-thread baseline below
 
     # --- 3. Multi-threaded eager ---
     t_mt = run_multithreaded_mm(a, b, num_threads, n=n_iters)
@@ -152,14 +196,15 @@ def run(matrix_size: int = 512, num_threads: int | None = None,
                  baseline=t_eager * n_iters)
 
     print()
-    ft = not getattr(sys, "_is_gil_enabled", lambda: True)()
+    ft = not (sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True)
     if ft:
-        print("  Free-threaded: threads can dispatch torch ops simultaneously.")
-        print("  PyTorch's ATen kernel itself may still serialise on CPU via")
-        print("  its own OpenMP/thread pool — see torch.set_num_threads(1).")
+        print("  Free-threaded: threads dispatch torch ops simultaneously. Note")
+        print("  ATen CPU kernels also use their own OpenMP pool, so for a fair")
+        print("  per-thread view set torch.set_num_threads(1).")
     else:
-        print("  GIL: only one Python thread runs at a time, so multi-thread")
-        print("  wall time ≈ n_threads × single-thread time.")
+        print("  GIL active: only one Python thread runs at a time, so multi-thread")
+        print("  wall time ≈ n_threads × single-thread time. (If this is a NoGIL")
+        print("  build, the GIL was re-enabled by the Triton import above.)")
 
 
 if __name__ == "__main__":

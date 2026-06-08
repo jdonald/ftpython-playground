@@ -25,7 +25,9 @@ Tracking issues
 ---------------
 * Triton CPU backend: https://github.com/triton-lang/triton-cpu
 * free-threading / Py_MOD_GIL_NOT_USED for triton:
-  https://github.com/triton-lang/triton/issues/5563
+  https://github.com/triton-lang/triton/issues/8491
+* free-threading segfault on 3.13t:
+  https://github.com/triton-lang/triton/issues/6721
 
 This file will SKIP gracefully if triton-cpu is not installed and documents
 what you would expect to see if it were.
@@ -162,7 +164,7 @@ def _print_nogil_notes() -> None:
     print("    temporarily re-enables the GIL for the duration of the import.")
     print("  - Once imported, Triton kernels compile to native code and execute")
     print("    without the GIL; Python orchestration still takes the GIL.")
-    print("  - Tracked: https://github.com/triton-lang/triton/issues/5563")
+    print("  - Tracked: https://github.com/triton-lang/triton/issues/8491")
     print()
 
 
