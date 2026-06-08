@@ -306,8 +306,24 @@ What the script does (and the non-obvious things needed to make it work):
      `'create' is not a member`, `SideEffects::Resource` mismatches.
    Match `head -c8 cmake/llvm-hash.txt` to the LLVM revision. If your distro
    doesn't ship it, build LLVM from that commit (Release + `BUILD_SHARED_LIBS=ON`
-   + `LLVM_TARGETS_TO_BUILD=X86` keeps it to ~10 GB / ~1–2 h on 4 cores), which
-   is exactly what `scripts/build_triton_cpu.sh --build-llvm` does.
+   + `LLVM_TARGETS_TO_BUILD="X86;NVPTX;AMDGPU"` + `LLVM_ENABLE_PROJECTS="mlir;lld"`,
+   ~10 GB / ~1–2 h on 4 cores), which is exactly what
+   `scripts/build_triton_cpu.sh --build-llvm` does.
+   **Critical**: also build LLD from the same source. The distro `lld-18` ships a
+   `LLDConfig.cmake` that requires `LLVM 18 EXACT`, which fails against our
+   custom LLVM.
+4. **Use the SAME C++ compiler as LLVM.** ⚠️ This is easy to miss. MLIR uses
+   `TypeID` to match op traits and dialect types across shared-library boundaries.
+   When `BUILD_SHARED_LIBS=ON`, each MLIR `.so` uses `__PRETTY_FUNCTION__` to
+   produce a stable type-name string for the registry. GCC and Clang produce
+   **different strings** for the same C++ type, causing a runtime TypeID mismatch:
+   traits that ARE registered (e.g. `IsolatedFromAbove` on `tt.func`) don't match
+   the TypeID the pass-manager looks up. Symptom: `'tt.func' op trying to schedule
+   a pass on an operation not marked as 'IsolatedFromAbove'`. Fix: compile
+   triton-cpu with `clang++-18` (or whichever compiler built LLVM).
+   ```bash
+   CC=clang-18 CXX=clang++-18 pip install -e . --no-build-isolation
+   ```
 4. **Install build deps and compile:**
    ```bash
    uv pip install --python <py> ninja cmake pybind11 wheel setuptools
